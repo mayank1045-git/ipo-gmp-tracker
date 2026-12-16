@@ -45,29 +45,31 @@ def clean(value):
     return value
 
 
+def normalize_source_text(value):
+    """Normalize unusual spaces and dash characters from scraped HTML."""
+    value = unicodedata.normalize("NFKC", str(value or ""))
+    value = value.replace("\u00a0", " ").replace("\u2009", " ").replace("\u202f", " ")
+    value = re.sub(r"[\u2010-\u2015\u2212]", "-", value)
+    return re.sub(r"\s+", " ", value).strip()
+
+
 def extract_ipo_date_range(text):
-    """Extract the IPO bidding range, excluding a separate listing date."""
-    text = str(text).replace("–", "-").replace("—", "-")
-
+    """Extract IPO bidding dates, not the listing date elsewhere in the row."""
+    text = normalize_source_text(text)
     patterns = [
-        # 15th - 17th Dec 2026
-        r"\b\d{1,2}(?:st|nd|rd|th)?\s*-\s*"
-        r"\d{1,2}(?:st|nd|rd|th)?\s+[A-Za-z]{3,9}\s+\d{4}\b",
-
-        # 15 Dec - 17 Dec 2026
-        r"\b\d{1,2}(?:st|nd|rd|th)?\s+[A-Za-z]{3,9}\s*-\s*"
-        r"\d{1,2}(?:st|nd|rd|th)?\s+[A-Za-z]{3,9}\s+\d{4}\b",
-
-        # 16th Dec 2026 - 12th Mar 2027
-        r"\b\d{1,2}(?:st|nd|rd|th)?\s+[A-Za-z]{3,9}\s+\d{4}\s*-\s*"
-        r"\d{1,2}(?:st|nd|rd|th)?\s+[A-Za-z]{3,9}\s+\d{4}\b",
+        r"\b(\d{1,2})(?:st|nd|rd|th)?\s*-\s*(\d{1,2})(?:st|nd|rd|th)?\s+([A-Za-z]{3,9})\s+(\d{4})\b",
+        r"\b(\d{1,2})(?:st|nd|rd|th)?\s+([A-Za-z]{3,9})\s*-\s*(\d{1,2})(?:st|nd|rd|th)?\s+([A-Za-z]{3,9})\s+(\d{4})\b",
+        r"\b(\d{1,2})(?:st|nd|rd|th)?\s+([A-Za-z]{3,9})\s+(\d{4})\s*-\s*(\d{1,2})(?:st|nd|rd|th)?\s+([A-Za-z]{3,9})\s+(\d{4})\b",
     ]
-
-    for pattern in patterns:
+    for i, pattern in enumerate(patterns):
         match = re.search(pattern, text, re.IGNORECASE)
-        if match:
-            return match.group(0).strip()
-
+        if not match:
+            continue
+        if i == 0:
+            return f"{match.group(1)} - {match.group(2)} {match.group(3)} {match.group(4)}"
+        if i == 1:
+            return f"{match.group(1)} {match.group(2)} - {match.group(3)} {match.group(4)} {match.group(5)}"
+        return match.group(0)
     return None
 
 
@@ -92,74 +94,71 @@ def extract_price_band(text):
 def parse_zerodha():
     response = requests.get(ZERODHA_URL, headers=HEADERS, timeout=25)
     response.raise_for_status()
-
     soup = BeautifulSoup(response.text, "html.parser")
     table_rows = soup.select("tr")
-
     if not table_rows:
         raise ValueError(
             "Zerodha returned no table rows. "
-            f"HTTP {response.status_code}; "
-            f"content type: {response.headers.get('Content-Type')}"
+            f"HTTP {response.status_code}; content type: {response.headers.get('Content-Type')}"
         )
 
     found = []
     diagnostics = []
-
-    # Search every table row instead of assuming the Live IPOs table is
-    # always the first table on the page.
     for row in table_rows:
-        link = row.find("a", href=True)
-        if not link:
+        row_text = normalize_source_text(row.get_text(" ", strip=True))
+        if not row_text:
             continue
 
-        label = link.get_text(" ", strip=True)
-        row_text = row.get_text(" ", strip=True)
-
-        category_match = re.search(
-            r"\b(Mainboard|SME|SSE)\b", label, re.IGNORECASE
+        # Zerodha row text is typically: TICKER CATEGORY COMPANY IPO-DATES LISTING-DATE PRICE.
+        # Extract the company name from the category-to-ISO-date section rather than
+        # relying on which cell/link happens to contain the company label.
+        company_match = re.search(
+            r"\b(?:Mainboard|SME|SSE)\b\s*(.*?)\s+\d{4}-\d{2}-\d{2}\b",
+            row_text,
+            re.IGNORECASE,
         )
-        name = (
-            label[category_match.end():].strip()
-            if category_match else label
-        )
+        # Some SSE rows omit the ISO listing-date field, so anchor the name
+        # to the first written IPO date instead.
+        if not company_match:
+            company_match = re.search(
+                r"\b(?:Mainboard|SME|SSE)\b\s*(.*?)\s+"
+                r"\d{1,2}(?:st|nd|rd|th)?\s+[A-Za-z]{3,9}\s+\d{4}\b",
+                row_text,
+                re.IGNORECASE,
+            )
+        if not company_match:
+            if len(diagnostics) < 8 and re.search(r"\b(?:Mainboard|SME|SSE)\b", row_text, re.I):
+                diagnostics.append(row_text[:250])
+            continue
 
-        # Extract the IPO date range from the entire row. The row also
-        # contains a separate listing date, which this parser ignores.
+        name = company_match.group(1).strip(" -|:")
         date_range = extract_ipo_date_range(row_text)
-
-        if not date_range:
-            if len(diagnostics) < 8:
-                diagnostics.append(row_text[:250])
-            continue
-
         price_band, upper_price = extract_price_band(row_text)
-
-        if not name or not price_band or upper_price is None:
+        if not name or not date_range or not price_band or upper_price is None:
             if len(diagnostics) < 8:
                 diagnostics.append(row_text[:250])
             continue
 
+        link = row.find("a", href=True)
+        detail_url = urljoin(ZERODHA_URL, link["href"]) if link else ZERODHA_URL
         found.append({
             "name": name,
             "date_range": date_range,
             "price_band": price_band,
             "upper_price": upper_price,
-            "zerodha_url": ZERODHA_URL,
+            "zerodha_url": detail_url,
         })
 
     if not found:
-        preview = " | ".join(diagnostics) if diagnostics else "No linked IPO rows found"
+        preview = " | ".join(diagnostics) if diagnostics else "No matching IPO rows found"
         raise ValueError(
-            "Zerodha table rows were found, but no valid IPO rows could be parsed. "
+            "Zerodha rows were found, but the company/date/price fields could not be parsed. "
             f"Row preview: {preview}"
         )
 
-    # Deduplicate in case the page repeats a row in a responsive layout.
     unique = {}
     for item in found:
         unique[clean(item["name"])] = item
-
     return list(unique.values())
 
 
