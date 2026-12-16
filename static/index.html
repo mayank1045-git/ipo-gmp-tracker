@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#101827"><meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<title>IPO GMP Tracker</title>
+<link rel="manifest" href="/static/manifest.webmanifest">
+<style>
+:root{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#172033;background:#f4f6fa}
+*{box-sizing:border-box}body{margin:0;padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom)}
+header{background:#101827;color:white;padding:24px 18px 20px;border-radius:0 0 22px 22px}
+h1{font-size:24px;margin:0 0 5px}.sub{color:#b8c3d5;font-size:13px}
+main{padding:16px;max-width:760px;margin:auto}
+button{border:0;border-radius:13px;background:#2563eb;color:white;font-weight:700;font-size:16px;padding:14px 18px;width:100%;cursor:pointer}
+button:disabled{opacity:.6}.meta{font-size:12px;color:#667085;margin:12px 2px}
+.card{background:white;border:1px solid #e5e9f0;border-radius:16px;padding:15px;margin:12px 0;box-shadow:0 2px 8px #18223008}
+.top{display:flex;justify-content:space-between;gap:10px;align-items:flex-start}
+.name{font-weight:750;font-size:16px}.tag{font-size:11px;border-radius:20px;padding:5px 9px;background:#e9f7ef;color:#167346;white-space:nowrap}
+.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:15px}
+.cell{background:#f6f8fb;border-radius:10px;padding:9px}.label{font-size:10px;color:#667085}.value{font-size:15px;font-weight:700;margin-top:4px}
+.positive{color:#13834b}.negative{color:#c0392b}.muted{color:#667085}
+.small{font-size:11px;color:#778195;margin-top:10px;line-height:1.45}
+a{color:#2563eb;text-decoration:none}.empty{text-align:center;padding:28px 12px;color:#667085}
+.notice{font-size:11px;color:#6b7280;line-height:1.5;margin:18px 2px}
+</style></head>
+<body>
+<header><h1>IPO GMP Tracker</h1><div class="sub">Live IPOs from Zerodha · GMP from public market data</div></header>
+<main>
+<button id="refresh" onclick="loadData()">↻ Check latest IPOs</button>
+<div class="card" style="margin-top:12px">
+ <div class="top"><div><div class="name">GMP change alerts</div><div class="small">Get a browser notification when an IPO's GMP moves by your chosen amount between refreshes.</div></div></div>
+ <label style="display:block;margin-top:12px;font-size:13px"><input type="checkbox" id="alertsEnabled"> Enable notifications</label>
+ <label style="display:block;margin-top:12px;font-size:13px">Alert threshold (₹)
+  <input id="threshold" type="number" min="1" value="10" step="1" style="width:76px;padding:7px;border:1px solid #d7dce5;border-radius:8px;margin-left:6px">
+ </label>
+ <div class="small">Notifications work while this app is open and you refresh it. Background push alerts require a separately configured push service.</div>
+</div>
+<div id="meta" class="meta">Tap refresh to fetch the latest data.</div>
+<div id="list"></div>
+<div class="notice">GMP is unofficial, unverified and may change quickly. It is not a forecast or a recommendation to apply. A missing GMP means no matching quote was found. Verify issue dates and application availability in Kite before acting.</div>
+<div class="notice">Sources: <a href="https://zerodha.com/ipo/" target="_blank">Zerodha IPO listing</a> · <a href="https://ipotick.in/gmp" target="_blank">IPOtick GMP</a></div>
+</main>
+<script>
+function fmtDate(s){if(!s)return "—";return new Date(s+"T00:00:00").toLocaleDateString("en-IN",{day:"2-digit",month:"short",year:"numeric"})}
+function daysLeft(s){if(!s)return "—";let a=new Date();a.setHours(0,0,0,0);let b=new Date(s+"T00:00:00");return Math.ceil((b-a)/86400000)}
+function render(data){
+ const list=document.getElementById("list");list.innerHTML="";
+ if(!data.ipos||!data.ipos.length){list.innerHTML='<div class="empty">No live IPOs found in Zerodha’s public listing.</div>';return}
+ data.ipos.forEach(x=>{
+  let g=x.gmp===null?"Not available":(x.gmp>=0?"+":"−")+"₹"+Math.abs(x.gmp);
+  let pct=(x.gmp!==null&&x.issue_price)?(x.gmp/x.issue_price*100):null;
+  let left=daysLeft(x.closing_date);
+  let c=document.createElement("section");c.className="card";
+  c.innerHTML=`<div class="top"><div class="name">${x.name}</div><span class="tag">Live on Zerodha</span></div>
+  <div class="grid">
+   <div class="cell"><div class="label">GMP</div><div class="value ${x.gmp>0?'positive':x.gmp<0?'negative':'muted'}">${g}</div></div>
+   <div class="cell"><div class="label">GMP %</div><div class="value">${pct===null?'—':(pct>=0?'+':'')+pct.toFixed(1)+'%'}</div></div>
+   <div class="cell"><div class="label">Closing date</div><div class="value">${fmtDate(x.closing_date)}</div></div>
+  </div><div class="small">Issue dates: ${x.date_range||'—'} · ${left=== "—"?'':left<0?'Closed':left===0?'Closes today':left+' day(s) left'}</div>
+  <div class="small">Price band: ${x.price_band||'—'} · GMP update: ${x.gmp_updated||'Not supplied'}</div>`;
+  list.appendChild(c);
+ });
+}
+const previousGmp = {};
+let hasBaseline = false;
+async function requestAlerts(){
+ if(!("Notification" in window)){alert("Notifications are not supported by this browser.");return false;}
+ const p = await Notification.requestPermission();
+ if(p !== "granted"){alert("Please allow notifications in Safari settings.");return false;}
+ return true;
+}
+document.getElementById("alertsEnabled").addEventListener("change", async e=>{
+ if(e.target.checked && !(await requestAlerts())) e.target.checked=false;
+});
+function checkGmpChanges(ipos){
+ const enabled=document.getElementById("alertsEnabled").checked;
+ const threshold=Math.max(1,Number(document.getElementById("threshold").value)||10);
+ const changes=[];
+ ipos.forEach(x=>{
+  if(x.gmp===null || x.gmp===undefined)return;
+  const key=x.name.toLowerCase().trim();
+  if(hasBaseline && Object.prototype.hasOwnProperty.call(previousGmp,key)){
+   const delta=x.gmp-previousGmp[key];
+   if(Math.abs(delta)>=threshold) changes.push({name:x.name,delta});
+  }
+  previousGmp[key]=x.gmp;
+ });
+ if(enabled && "Notification" in window && Notification.permission==="granted"){
+  changes.forEach(c=>{
+   new Notification("IPO GMP changed: "+c.name,{body:(c.delta>0?"Increased by ₹":"Decreased by ₹")+Math.abs(c.delta).toFixed(0)});
+  });
+ }
+ hasBaseline=true;
+}
+async function loadData(){
+ const b=document.getElementById("refresh"),m=document.getElementById("meta");
+ b.disabled=true;b.textContent="Checking…";m.textContent="Fetching Zerodha and GMP sources…";
+ try{let r=await fetch("/api/ipos",{cache:"no-store"});if(!r.ok)throw new Error((await r.json()).detail||"Refresh failed");let d=await r.json();checkGmpChanges(d.ipos||[]);render(d);m.textContent="Last checked: "+new Date(d.updated_at).toLocaleString("en-IN");}
+ catch(e){m.textContent="Could not refresh: "+e.message;document.getElementById("list").innerHTML='<div class="empty">The data sources may be temporarily unavailable. Please try again.</div>'}
+ finally{b.disabled=false;b.textContent="↻ Check latest IPOs"}
+}
+if("serviceWorker" in navigator){navigator.serviceWorker.register("/static/sw.js").catch(()=>{})}
+</script></body></html>
