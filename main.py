@@ -94,22 +94,28 @@ def parse_zerodha():
     response.raise_for_status()
 
     soup = BeautifulSoup(response.text, "html.parser")
-    tables = soup.find_all("table")
-    if not tables:
-        raise ValueError("No IPO tables found on Zerodha")
+    table_rows = soup.select("tr")
+
+    if not table_rows:
+        raise ValueError(
+            "Zerodha returned no table rows. "
+            f"HTTP {response.status_code}; "
+            f"content type: {response.headers.get('Content-Type')}"
+        )
 
     found = []
-    # Zerodha's first table is the Live IPOs table.
-    for row in tables[0].find_all("tr"):
-        cells = row.find_all(["td", "th"])
-        if not cells:
-            continue
+    diagnostics = []
 
+    # Search every table row instead of assuming the Live IPOs table is
+    # always the first table on the page.
+    for row in table_rows:
         link = row.find("a", href=True)
         if not link:
             continue
 
         label = link.get_text(" ", strip=True)
+        row_text = row.get_text(" ", strip=True)
+
         category_match = re.search(
             r"\b(Mainboard|SME|SSE)\b", label, re.IGNORECASE
         )
@@ -117,23 +123,22 @@ def parse_zerodha():
             label[category_match.end():].strip()
             if category_match else label
         )
-        if not name:
-            continue
 
-        cell_texts = [cell.get_text(" ", strip=True) for cell in cells]
-        row_text = " ".join(cell_texts)
-
+        # Extract the IPO date range from the entire row. The row also
+        # contains a separate listing date, which this parser ignores.
         date_range = extract_ipo_date_range(row_text)
+
         if not date_range:
+            if len(diagnostics) < 8:
+                diagnostics.append(row_text[:250])
             continue
 
-        price_band = None
-        upper_price = None
-        for cell_text in cell_texts:
-            if "₹" in cell_text:
-                price_band, upper_price = extract_price_band(cell_text)
-                if price_band:
-                    break
+        price_band, upper_price = extract_price_band(row_text)
+
+        if not name or not price_band or upper_price is None:
+            if len(diagnostics) < 8:
+                diagnostics.append(row_text[:250])
+            continue
 
         found.append({
             "name": name,
@@ -144,9 +149,18 @@ def parse_zerodha():
         })
 
     if not found:
-        raise ValueError("No valid Live IPO records found on Zerodha")
+        preview = " | ".join(diagnostics) if diagnostics else "No linked IPO rows found"
+        raise ValueError(
+            "Zerodha table rows were found, but no valid IPO rows could be parsed. "
+            f"Row preview: {preview}"
+        )
 
-    return found
+    # Deduplicate in case the page repeats a row in a responsive layout.
+    unique = {}
+    for item in found:
+        unique[clean(item["name"])] = item
+
+    return list(unique.values())
 
 
 def closing_date(date_range):
