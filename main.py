@@ -3,7 +3,10 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pathlib import Path
-import requests, pandas as pd, re, unicodedata
+from urllib.parse import urljoin
+import requests
+import re
+import unicodedata
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -13,74 +16,131 @@ app.mount("/static", StaticFiles(directory=BASE / "static"), name="static")
 
 ZERODHA_URL = "https://zerodha.com/ipo/"
 GMP_URL = "https://ipotick.in/gmp"
-HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; IPO-GMP-Tracker/1.0)"}
+HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                  "AppleWebKit/537.36 Chrome/120.0 Safari/537.36"
+}
 
-def clean(s):
-    s = unicodedata.normalize("NFKD", str(s)).lower()
-    s = re.sub(r"[^a-z0-9]+", " ", s)
-    return " ".join(s.split())
 
-def get_tables(url):
-    r = requests.get(url, headers=HEADERS, timeout=20)
-    r.raise_for_status()
-    try:
-        return pd.read_html(r.text)
-    except ValueError as e:
-        raise ValueError(
-            f"No HTML tables found at {url}. "
-            f"HTTP status: {r.status_code}. "
-            f"Content type: {r.headers.get('Content-Type')}"
-        ) from e
+def clean(value):
+    value = unicodedata.normalize("NFKD", str(value)).lower()
+    value = re.sub(r"[^a-z0-9]+", " ", value)
+    value = " ".join(value.split())
+
+    # Longest suffixes first, so "private limited" is removed as one suffix.
+    for suffix in (
+        " private limited",
+        " pvt limited",
+        " pvt ltd",
+        " limited",
+        " ltd",
+        " private",
+        " pvt",
+        " inc",
+    ):
+        if value.endswith(suffix):
+            value = value[:-len(suffix)].strip()
+            break
+
+    return value
+
+
+def extract_ipo_date_range(text):
+    """Extract the IPO bidding range, excluding a separate listing date."""
+    text = str(text).replace("–", "-").replace("—", "-")
+
+    patterns = [
+        # 15th - 17th Dec 2026
+        r"\b\d{1,2}(?:st|nd|rd|th)?\s*-\s*"
+        r"\d{1,2}(?:st|nd|rd|th)?\s+[A-Za-z]{3,9}\s+\d{4}\b",
+
+        # 15 Dec - 17 Dec 2026
+        r"\b\d{1,2}(?:st|nd|rd|th)?\s+[A-Za-z]{3,9}\s*-\s*"
+        r"\d{1,2}(?:st|nd|rd|th)?\s+[A-Za-z]{3,9}\s+\d{4}\b",
+
+        # 16th Dec 2026 - 12th Mar 2027
+        r"\b\d{1,2}(?:st|nd|rd|th)?\s+[A-Za-z]{3,9}\s+\d{4}\s*-\s*"
+        r"\d{1,2}(?:st|nd|rd|th)?\s+[A-Za-z]{3,9}\s+\d{4}\b",
+    ]
+
+    for pattern in patterns:
+        match = re.search(pattern, text, re.IGNORECASE)
+        if match:
+            return match.group(0).strip()
+
+    return None
+
+
+def extract_price_band(text):
+    match = re.search(
+        r"₹\s*([\d,]+(?:\.\d+)?)"
+        r"(?:\s*[-–—]\s*₹?\s*([\d,]+(?:\.\d+)?))?",
+        str(text)
+    )
+    if not match:
+        return None, None
+
+    first = float(match.group(1).replace(",", ""))
+    upper = (
+        float(match.group(2).replace(",", ""))
+        if match.group(2)
+        else first
+    )
+    return match.group(0).strip(), upper
 
 
 def parse_zerodha():
-    r = requests.get(ZERODHA_URL, headers=HEADERS, timeout=20)
-    r.raise_for_status()
+    response = requests.get(ZERODHA_URL, headers=HEADERS, timeout=25)
+    response.raise_for_status()
 
-    soup = BeautifulSoup(r.text, "html.parser")
+    soup = BeautifulSoup(response.text, "html.parser")
     tables = soup.find_all("table")
-
     if not tables:
         raise ValueError("No IPO tables found on Zerodha")
 
     found = []
-
-    # First table is the Live IPOs table
-    for tr in tables[0].find_all("tr"):
-        cells = tr.find_all(["td", "th"])
-
-        if len(cells) < 5:
+    # Zerodha's first table is the Live IPOs table.
+    for row in tables[0].find_all("tr"):
+        cells = row.find_all(["td", "th"])
+        if not cells:
             continue
 
-        link = cells[1].find("a", href=True)
+        link = row.find("a", href=True)
         if not link:
             continue
 
         label = link.get_text(" ", strip=True)
-
-        # Remove ticker and board category
         category_match = re.search(
-            r"\b(Mainboard|SME|SSE)\b",
-            label,
-            re.IGNORECASE
+            r"\b(Mainboard|SME|SSE)\b", label, re.IGNORECASE
         )
-
-        if category_match:
-            name = label[category_match.end():].strip()
-        else:
-            name = label
-
-        date_text = cells[2].get_text(" ", strip=True)
-        price_text = cells[4].get_text(" ", strip=True)
-
-        # Ignore invalid or incomplete rows
-        if not name or not re.search(r"\d", date_text):
+        name = (
+            label[category_match.end():].strip()
+            if category_match else label
+        )
+        if not name:
             continue
+
+        cell_texts = [cell.get_text(" ", strip=True) for cell in cells]
+        row_text = " ".join(cell_texts)
+
+        date_range = extract_ipo_date_range(row_text)
+        if not date_range:
+            continue
+
+        price_band = None
+        upper_price = None
+        for cell_text in cell_texts:
+            if "₹" in cell_text:
+                price_band, upper_price = extract_price_band(cell_text)
+                if price_band:
+                    break
 
         found.append({
             "name": name,
-            "date_range": date_text,
-            "price_band": price_text
+            "date_range": date_range,
+            "price_band": price_band,
+            "upper_price": upper_price,
+            "zerodha_url": ZERODHA_URL,
         })
 
     if not found:
@@ -88,31 +148,74 @@ def parse_zerodha():
 
     return found
 
+
 def closing_date(date_range):
-    # Handles formats such as "11th – 15th Dec 2026" and "15 Dec - 17 Dec".
-    s = str(date_range).replace("–", "-").replace("—", "-")
-    m = re.search(r"(\d{1,2})(?:st|nd|rd|th)?\s*-\s*(\d{1,2})(?:st|nd|rd|th)?\s*([A-Za-z]{3,9})\s*(\d{4})", s)
-    if m:
-        return datetime.strptime(f"{m.group(2)} {m.group(3)} {m.group(4)}", "%d %b %Y").date().isoformat()
-    m = re.search(r"(\d{1,2})(?:st|nd|rd|th)?\s+([A-Za-z]{3,9})\s*-\s*(\d{1,2})(?:st|nd|rd|th)?\s+([A-Za-z]{3,9})\s+(\d{4})", s)
-    if m:
-        return datetime.strptime(f"{m.group(3)} {m.group(4)} {m.group(5)}", "%d %b %Y").date().isoformat()
-    m = re.search(r"(\d{1,2})(?:st|nd|rd|th)?\s*-\s*(\d{1,2})(?:st|nd|rd|th)?\s+([A-Za-z]{3,9})", s)
-    if m:
-        year = datetime.now(ZoneInfo("Asia/Kolkata")).year
-        return datetime.strptime(f"{m.group(2)} {m.group(3)} {year}", "%d %b %Y").date().isoformat()
+    if not date_range:
+        return None
+
+    text = str(date_range).replace("–", "-").replace("—", "-")
+
+    # Range with month repeated: 16 Dec 2026 - 12 Mar 2027
+    match = re.search(
+        r"(\d{1,2})(?:st|nd|rd|th)?\s+[A-Za-z]{3,9}\s+\d{4}\s*-\s*"
+        r"(\d{1,2})(?:st|nd|rd|th)?\s+([A-Za-z]{3,9})\s+(\d{4})",
+        text,
+        re.IGNORECASE
+    )
+    if match:
+        return datetime.strptime(
+            f"{match.group(2)} {match.group(3)} {match.group(4)}",
+            "%d %b %Y"
+        ).date().isoformat()
+
+    # Range with month/year at the end: 15th - 17th Dec 2026
+    match = re.search(
+        r"(\d{1,2})(?:st|nd|rd|th)?\s*-\s*"
+        r"(\d{1,2})(?:st|nd|rd|th)?\s+([A-Za-z]{3,9})\s+(\d{4})",
+        text,
+        re.IGNORECASE
+    )
+    if match:
+        return datetime.strptime(
+            f"{match.group(2)} {match.group(3)} {match.group(4)}",
+            "%d %b %Y"
+        ).date().isoformat()
+
+    # Range with both months: 15 Dec - 17 Dec 2026
+    match = re.search(
+        r"(\d{1,2})(?:st|nd|rd|th)?\s+([A-Za-z]{3,9})\s*-\s*"
+        r"(\d{1,2})(?:st|nd|rd|th)?\s+([A-Za-z]{3,9})\s+(\d{4})",
+        text,
+        re.IGNORECASE
+    )
+    if match:
+        return datetime.strptime(
+            f"{match.group(3)} {match.group(4)} {match.group(5)}",
+            "%d %b %Y"
+        ).date().isoformat()
+
     return None
 
 
+def parse_number(text):
+    match = re.search(r"-?\s*₹?\s*([\d,]+(?:\.\d+)?)", str(text))
+    return (
+        float(match.group(1).replace(",", ""))
+        if match else None
+    )
+
+
 def parse_gmp():
-    r = requests.get(GMP_URL, headers=HEADERS, timeout=20)
-    r.raise_for_status()
+    response = requests.get(GMP_URL, headers=HEADERS, timeout=25)
+    response.raise_for_status()
 
-    soup = BeautifulSoup(r.text, "html.parser")
+    soup = BeautifulSoup(response.text, "html.parser")
     rows = []
+    seen = set()
 
+    # IPOtick's compact IPO cards contain exactly three numeric spans:
+    # upper price, GMP amount, and GMP percentage.
     for card in soup.select('a[href^="/ipo/"]'):
-        # IPO name
         name_el = card.select_one(
             ".flex.min-w-0.flex-col > .truncate"
         )
@@ -120,81 +223,143 @@ def parse_gmp():
             continue
 
         name = name_el.get_text(" ", strip=True)
-
-        # Card numeric fields: issue price, GMP, GMP percentage
+        href = card.get("href")
         nums = card.select("span.num")
-        if len(nums) < 3:
+
+        # Avoid accidentally reading a different desktop/table layout.
+        if len(nums) != 3:
             continue
 
-        def number(value):
-            match = re.search(r"-?\s*₹?\s*([\d,.]+)", value)
-            return float(match.group(1).replace(",", "")) if match else None
-
-        issue_price = number(nums[0].get_text(strip=True))
-        gmp = number(nums[1].get_text(strip=True))
-
+        values = [item.get_text(" ", strip=True) for item in nums]
+        issue_price = parse_number(values[0])
+        gmp = parse_number(values[1])
         pct_match = re.search(
-            r"[+-]?\s*([\d.]+)\s*%",
-            nums[2].get_text(strip=True)
-        )
-        gmp_pct = (
-            float(pct_match.group(1))
-            if pct_match else None
+            r"([+-]?\d+(?:\.\d+)?)\s*%", values[2]
         )
 
-        if issue_price is None or gmp is None:
+        if issue_price is None or gmp is None or not pct_match:
             continue
+
+        gmp_pct = float(pct_match.group(1))
+        key = clean(name)
+        if not key or key in seen:
+            continue
+        seen.add(key)
 
         rows.append({
             "name": name,
-            "gmp": gmp,
             "issue_price": issue_price,
+            "gmp": gmp,
             "gmp_pct": gmp_pct,
-            "gmp_status": "",
-            "gmp_updated": ""
+            "detail_url": urljoin(GMP_URL, href),
+            "gmp_updated": None,
         })
 
     if not rows:
-        raise ValueError("IPOtick cards found, but no valid GMP data extracted")
+        raise ValueError(
+            "IPOtick responded, but no valid three-value GMP cards were found"
+        )
 
     return rows
+
+
+def fetch_lot_size(detail_url):
+    """Read the one-lot share quantity from the IPOtick detail page."""
+    if not detail_url:
+        return None
+
+    try:
+        response = requests.get(
+            detail_url, headers=HEADERS, timeout=20
+        )
+        response.raise_for_status()
+        page_text = BeautifulSoup(
+            response.text, "html.parser"
+        ).get_text(" ", strip=True)
+
+        match = re.search(
+            r"Lot\s+size\s*([\d,]+)\s*shares",
+            page_text,
+            re.IGNORECASE
+        )
+        if match:
+            return int(match.group(1).replace(",", ""))
+
+        return None
+    except requests.RequestException:
+        # A missing lot size must not prevent the other IPO data from loading.
+        return None
+
 
 @app.get("/")
 def home():
     return FileResponse(BASE / "static" / "index.html")
+
 
 @app.get("/api/ipos")
 def ipos():
     try:
         live = parse_zerodha()
         gmp_rows = parse_gmp()
+
+        gmp_lookup = {
+            clean(item["name"]): item
+            for item in gmp_rows
+            if item.get("name")
+        }
+
         result = []
         for ipo in live:
-            end = closing_date(ipo["date_range"])
             name_key = clean(ipo["name"])
-            match = None
-            # Name matching: exact normalized match first, then containment.
-            for g in gmp_rows:
-                gkey = clean(g["name"])
-                if name_key == gkey or name_key in gkey or gkey in name_key:
-                    match = g; break
+            match = gmp_lookup.get(name_key)
+
+            lot_size = (
+                fetch_lot_size(match.get("detail_url"))
+                if match else None
+            )
+            upper_price = ipo.get("upper_price")
+            amount_payable = (
+                round(lot_size * upper_price, 2)
+                if lot_size is not None and upper_price is not None
+                else None
+            )
+
             result.append({
                 **ipo,
-                "closing_date": end,
-                "gmp": match["gmp"] if match else None,
-                "issue_price": match["issue_price"] if match else None,
-                "gmp_updated": match["gmp_updated"] if match else None,
+                "closing_date": closing_date(ipo.get("date_range")),
+                "lot_size": lot_size,
+                "amount_payable_1_lot": amount_payable,
+                "gmp": match.get("gmp") if match else None,
+                "gmp_pct": match.get("gmp_pct") if match else None,
+                "issue_price": match.get("issue_price") if match else None,
+                "gmp_updated": match.get("gmp_updated") if match else None,
                 "gmp_source": GMP_URL if match else None,
-                "zerodha_url": ZERODHA_URL
             })
+
+        # Highest GMP percentage first; IPOs without a GMP quote go last.
+        result.sort(
+            key=lambda item: (
+                item["gmp_pct"] is not None,
+                item["gmp_pct"] if item["gmp_pct"] is not None else -1
+            ),
+            reverse=True
+        )
+
         return {
-            "updated_at": datetime.now(ZoneInfo("Asia/Kolkata")).isoformat(),
+            "updated_at": datetime.now(
+                ZoneInfo("Asia/Kolkata")
+            ).isoformat(),
             "source": ZERODHA_URL,
             "gmp_source": GMP_URL,
-            "ipos": result
+            "ipos": result,
         }
-    except Exception as e:
-        raise HTTPException(status_code=502, detail=f"Could not refresh IPO sources: {e}")
+
+    except Exception as error:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Could not refresh IPO sources: {error}"
+        )
+
 
 @app.get("/api/health")
 def health():
