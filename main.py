@@ -1,3 +1,4 @@
+from bs4 import BeautifulSoup
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -85,31 +86,60 @@ def closing_date(date_range):
         return datetime.strptime(f"{m.group(2)} {m.group(3)} {year}", "%d %b %Y").date().isoformat()
     return None
 
+
 def parse_gmp():
-    tables = get_tables(GMP_URL)
+    r = requests.get(GMP_URL, headers=HEADERS, timeout=20)
+    r.raise_for_status()
+
+    soup = BeautifulSoup(r.text, "html.parser")
     rows = []
-    for df in tables:
-        cols = [clean(c) for c in df.columns]
-        if not any("gmp" in c for c in cols):
+
+    for card in soup.select('a[href^="/ipo/"]'):
+        # IPO name
+        name_el = card.select_one(
+            ".flex.min-w-0.flex-col > .truncate"
+        )
+        if not name_el:
             continue
-        for _, row in df.iterrows():
-            item = {clean(k): str(v) for k, v in row.items()}
-            name = next((v for k, v in item.items() if any(t in k for t in ["ipo", "company", "name"])), "")
-            gmp_raw = next((v for k, v in item.items() if "gmp" in k), "")
-            price_raw = next((v for k, v in item.items() if "price" in k and "listing" not in k), "")
-            status = next((v for k, v in item.items() if "status" in k), "")
-            updated = next((v for k, v in item.items() if "updated" in k), "")
-            if not name or not gmp_raw:
-                continue
-            gmp_match = re.search(r"-?\s*₹?\s*([\d,.]+)", gmp_raw.replace(",", ""))
-            price_match = re.search(r"([\d,.]+)", price_raw.replace(",", ""))
-            rows.append({
-                "name": name,
-                "gmp": float(gmp_match.group(1)) if gmp_match else None,
-                "issue_price": float(price_match.group(1)) if price_match else None,
-                "gmp_status": status,
-                "gmp_updated": updated
-            })
+
+        name = name_el.get_text(" ", strip=True)
+
+        # Card numeric fields: issue price, GMP, GMP percentage
+        nums = card.select("span.num")
+        if len(nums) < 3:
+            continue
+
+        def number(value):
+            match = re.search(r"-?\s*₹?\s*([\d,.]+)", value)
+            return float(match.group(1).replace(",", "")) if match else None
+
+        issue_price = number(nums[0].get_text(strip=True))
+        gmp = number(nums[1].get_text(strip=True))
+
+        pct_match = re.search(
+            r"[+-]?\s*([\d.]+)\s*%",
+            nums[2].get_text(strip=True)
+        )
+        gmp_pct = (
+            float(pct_match.group(1))
+            if pct_match else None
+        )
+
+        if issue_price is None or gmp is None:
+            continue
+
+        rows.append({
+            "name": name,
+            "gmp": gmp,
+            "issue_price": issue_price,
+            "gmp_pct": gmp_pct,
+            "gmp_status": "",
+            "gmp_updated": ""
+        })
+
+    if not rows:
+        raise ValueError("IPOtick cards found, but no valid GMP data extracted")
+
     return rows
 
 @app.get("/")
