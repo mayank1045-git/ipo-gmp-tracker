@@ -22,7 +22,14 @@ def clean(s):
 def get_tables(url):
     r = requests.get(url, headers=HEADERS, timeout=20)
     r.raise_for_status()
-    return pd.read_html(r.text)
+    try:
+        return pd.read_html(r.text)
+    except ValueError as e:
+        raise ValueError(
+            f"No HTML tables found at {url}. "
+            f"HTTP status: {r.status_code}. "
+            f"Content type: {r.headers.get('Content-Type')}"
+        ) from e
 
 def parse_zerodha():
     tables = get_tables(ZERODHA_URL)
