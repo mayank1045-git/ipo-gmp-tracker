@@ -32,44 +32,61 @@ def get_tables(url):
             f"Content type: {r.headers.get('Content-Type')}"
         ) from e
 
+
 def parse_zerodha():
-    tables = get_tables(ZERODHA_URL)
+    r = requests.get(ZERODHA_URL, headers=HEADERS, timeout=20)
+    r.raise_for_status()
+
+    soup = BeautifulSoup(r.text, "html.parser")
+    tables = soup.find_all("table")
+
+    if not tables:
+        raise ValueError("No IPO tables found on Zerodha")
+
     found = []
-    for df in tables:
-        cols = [clean(c) for c in df.columns]
-        if not any("ipo date" in c or "issue date" in c or "date" == c for c in cols):
+
+    # First table is the Live IPOs table
+    for tr in tables[0].find_all("tr"):
+        cells = tr.find_all(["td", "th"])
+
+        if len(cells) < 5:
             continue
-        for _, row in df.iterrows():
-            vals = {clean(k): str(v) for k, v in row.items()}
-            joined = " ".join(vals.values())
-            # Zerodha's Live IPO table has issue dates in a range, unlike upcoming/closed sections.
-            if not re.search(r"\d{1,2}.*[-–].*\d{1,2}", joined):
-                continue
-            name = ""
-            date_text = ""
-            price_text = ""
-            for k, v in vals.items():
-                if "ipo date" in k or "issue date" in k:
-                    date_text = v
-                elif "price" in k:
-                    price_text = v
-                elif not name and ("stock" in k or "name" in k or "company" in k):
-                    name = v
-            if not name:
-                # Fallback: use first non-date/non-price cell.
-                for k, v in vals.items():
-                    if "date" not in k and "price" not in k and v.lower() != "nan":
-                        name = v
-                        break
-            if name and date_text:
-                found.append({"name": name, "date_range": date_text, "price_band": price_text})
-    # de-duplicate
-    out, seen = [], set()
-    for x in found:
-        key = clean(x["name"])
-        if key and key not in seen:
-            seen.add(key); out.append(x)
-    return out
+
+        link = cells[1].find("a", href=True)
+        if not link:
+            continue
+
+        label = link.get_text(" ", strip=True)
+
+        # Remove ticker and board category
+        category_match = re.search(
+            r"\b(Mainboard|SME|SSE)\b",
+            label,
+            re.IGNORECASE
+        )
+
+        if category_match:
+            name = label[category_match.end():].strip()
+        else:
+            name = label
+
+        date_text = cells[2].get_text(" ", strip=True)
+        price_text = cells[4].get_text(" ", strip=True)
+
+        # Ignore invalid or incomplete rows
+        if not name or not re.search(r"\d", date_text):
+            continue
+
+        found.append({
+            "name": name,
+            "date_range": date_text,
+            "price_band": price_text
+        })
+
+    if not found:
+        raise ValueError("No valid Live IPO records found on Zerodha")
+
+    return found
 
 def closing_date(date_range):
     # Handles formats such as "11th – 15th Dec 2026" and "15 Dec - 17 Dec".
